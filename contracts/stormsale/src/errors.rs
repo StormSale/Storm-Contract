@@ -15,4 +15,9 @@ pub enum Error {
     SaleNotAudited = 9,
     InsufficientBudget = 10,
     CampaignInactive = 11,
+    ContractPaused = 12,
+    InvalidCommissionRate = 13,
+    Overflow = 14,
+    InvalidSplitConfig = 15,
+    InvalidRoleTarget = 16,
 }

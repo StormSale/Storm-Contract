@@ -4,21 +4,22 @@ mod admin;
 mod affiliate;
 mod campaign;
 mod errors;
+mod split;
 mod storage;
 
 #[cfg(test)]
 mod test;
 
 use errors::Error;
-use soroban_sdk::{contract, contractimpl, Address, Env};
-use storage::{AudienceType, Campaign, RoleType, Sale};
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
+use storage::{AudienceType, Campaign, RoleType, Sale, SplitRecipient, SplitRecord};
 
 #[contract]
 pub struct StormSaleContract;
 
 #[contractimpl]
 impl StormSaleContract {
-    /// Initialize the contract with an admin and the XLM token address
+    /// Initialize the contract with an admin and the default escrow token address (e.g. XLM SAC)
     pub fn init(env: Env, admin: Address, token: Address) -> Result<(), Error> {
         admin::init(env, admin, token)
     }
@@ -31,6 +32,35 @@ impl StormSaleContract {
         role: RoleType,
     ) -> Result<(), Error> {
         admin::grant_role(env, admin, target, role)
+    }
+
+    /// Revoke an elevated role from an address, returning it to default Affiliate (Admin only)
+    pub fn revoke_role(env: Env, admin: Address, target: Address) -> Result<(), Error> {
+        admin::revoke_role(env, admin, target)
+    }
+
+    /// Rotate contract ownership to a new admin address (Current Admin only)
+    pub fn transfer_admin(
+        env: Env,
+        current_admin: Address,
+        new_admin: Address,
+    ) -> Result<(), Error> {
+        admin::transfer_admin(env, current_admin, new_admin)
+    }
+
+    /// Emergency pause / unpause switch for state-mutating operations (Admin only)
+    pub fn set_paused(env: Env, admin: Address, paused: bool) -> Result<(), Error> {
+        admin::set_paused(env, admin, paused)
+    }
+
+    /// Read whether the contract is currently paused
+    pub fn is_paused(env: Env) -> bool {
+        storage::is_paused(&env)
+    }
+
+    /// Read the role assigned to an account (defaults to Affiliate)
+    pub fn get_role(env: Env, account: Address) -> RoleType {
+        storage::get_role(&env, &account)
     }
 
     /// Create a new affiliate campaign (Advertiser only, default B2C)
@@ -94,7 +124,7 @@ impl StormSaleContract {
         campaign::refund_escrow(env, advertiser, campaign_id)
     }
 
-    /// Log a sale (Advertiser only)
+    /// Log a sale (Advertiser or authorized B2B Operator)
     pub fn log_sale(
         env: Env,
         advertiser: Address,
@@ -120,6 +150,17 @@ impl StormSaleContract {
         affiliate::claim_payout(env, affiliate, campaign_id)
     }
 
+    /// Atomically split any Stellar asset (XLM, USDC, EURC, etc.) across a team/hackathon group
+    pub fn execute_split(
+        env: Env,
+        payer: Address,
+        token: Address,
+        total_amount: i128,
+        recipients: Vec<SplitRecipient>,
+    ) -> Result<u32, Error> {
+        split::execute_split(env, payer, token, total_amount, recipients)
+    }
+
     /// Get campaign metadata
     pub fn get_campaign(env: Env, campaign_id: u32) -> Result<Campaign, Error> {
         storage::get_campaign(&env, campaign_id).ok_or(Error::CampaignNotFound)
@@ -128,5 +169,10 @@ impl StormSaleContract {
     /// Get sale metadata
     pub fn get_sale(env: Env, campaign_id: u32, affiliate: Address) -> Result<Sale, Error> {
         storage::get_sale(&env, campaign_id, &affiliate).ok_or(Error::SaleNotFound)
+    }
+
+    /// Get executed split receipt metadata
+    pub fn get_split(env: Env, split_id: u32) -> Result<SplitRecord, Error> {
+        storage::get_split(&env, split_id).ok_or(Error::InvalidSplitConfig)
     }
 }

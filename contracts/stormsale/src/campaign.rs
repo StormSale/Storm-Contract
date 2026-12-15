@@ -1,7 +1,8 @@
-use crate::admin::check_role;
+use crate::admin::{check_role, require_not_paused};
 use crate::errors::Error;
 use crate::storage::{
-    self, get_campaign, get_token_address, set_campaign, AudienceType, Campaign, DataKey, RoleType,
+    self, extend_instance_ttl, get_campaign, get_token_address, set_campaign, AudienceType,
+    Campaign, DataKey, RoleType, MAX_BPS,
 };
 use soroban_sdk::{symbol_short, token, Address, Env};
 
@@ -32,8 +33,13 @@ pub fn create_targeted_campaign(
     budget: i128,
     audience: AudienceType,
 ) -> Result<u32, Error> {
+    require_not_paused(&env)?;
     advertiser.require_auth();
     check_role(&env, &advertiser, RoleType::Advertiser)?;
+
+    if commission_rate == 0 || commission_rate > MAX_BPS {
+        return Err(Error::InvalidCommissionRate);
+    }
 
     if budget <= 0 {
         return Err(Error::InvalidAmount);
@@ -42,18 +48,18 @@ pub fn create_targeted_campaign(
     let token_addr = get_token_address(&env).ok_or(Error::NotInitialized)?;
     let client = token::Client::new(&env, &token_addr);
 
-    // Transfer the budget from the advertiser to the smart contract escrow
-    client.transfer(&advertiser, &env.current_contract_address(), &budget);
-
-    let mut count: u32 = env
+    let count: u32 = env
         .storage()
         .instance()
         .get(&DataKey::CampaignCount)
         .unwrap_or(0);
-    count += 1;
+    let next_id = count.checked_add(1).ok_or(Error::Overflow)?;
+
+    // Transfer the budget from the advertiser to the smart contract escrow
+    client.transfer(&advertiser, &env.current_contract_address(), &budget);
 
     let campaign = Campaign {
-        id: count,
+        id: next_id,
         advertiser: advertiser.clone(),
         commission_rate,
         clearing_period,
@@ -62,10 +68,11 @@ pub fn create_targeted_campaign(
         audience,
     };
 
-    set_campaign(&env, count, &campaign);
+    set_campaign(&env, next_id, &campaign);
     env.storage()
         .instance()
-        .set(&DataKey::CampaignCount, &count);
+        .set(&DataKey::CampaignCount, &next_id);
+    extend_instance_ttl(&env);
 
     let audience_sym = match audience {
         AudienceType::B2C => symbol_short!("b2c"),
@@ -78,10 +85,10 @@ pub fn create_targeted_campaign(
             symbol_short!("created"),
             audience_sym,
         ),
-        (count, advertiser, budget),
+        (next_id, advertiser, budget),
     );
 
-    Ok(count)
+    Ok(next_id)
 }
 
 /// Authorize or revoke a B2B team operator to log sales on behalf of an advertiser
@@ -92,6 +99,7 @@ pub fn set_campaign_operator(
     operator: Address,
     approved: bool,
 ) -> Result<(), Error> {
+    require_not_paused(&env)?;
     advertiser.require_auth();
 
     let campaign = get_campaign(&env, campaign_id).ok_or(Error::CampaignNotFound)?;
@@ -116,6 +124,7 @@ pub fn top_up_budget(
     campaign_id: u32,
     amount: i128,
 ) -> Result<(), Error> {
+    require_not_paused(&env)?;
     advertiser.require_auth();
 
     let mut campaign = get_campaign(&env, campaign_id).ok_or(Error::CampaignNotFound)?;
@@ -132,13 +141,14 @@ pub fn top_up_budget(
         return Err(Error::InvalidAmount);
     }
 
+    let new_budget = campaign.budget.checked_add(amount).ok_or(Error::Overflow)?;
     let token_addr = get_token_address(&env).ok_or(Error::NotInitialized)?;
     let client = token::Client::new(&env, &token_addr);
 
     // Transfer additional budget from the advertiser to the smart contract escrow
     client.transfer(&advertiser, &env.current_contract_address(), &amount);
 
-    campaign.budget += amount;
+    campaign.budget = new_budget;
     set_campaign(&env, campaign_id, &campaign);
 
     env.events().publish(
@@ -149,7 +159,8 @@ pub fn top_up_budget(
     Ok(())
 }
 
-/// Allows advertiser to cancel/close campaign and refund remaining escrow budget
+/// Allows advertiser to cancel/close campaign and refund remaining unallocated escrow budget.
+/// Intentionally remains callable even if the contract is paused so advertisers can recover funds.
 pub fn refund_escrow(env: Env, advertiser: Address, campaign_id: u32) -> Result<i128, Error> {
     advertiser.require_auth();
 
@@ -167,6 +178,7 @@ pub fn refund_escrow(env: Env, advertiser: Address, campaign_id: u32) -> Result<
     let token_addr = get_token_address(&env).ok_or(Error::NotInitialized)?;
     let client = token::Client::new(&env, &token_addr);
 
+    // Checks-Effects-Interactions: update state before external token transfer
     campaign.budget = 0;
     campaign.active = false;
     set_campaign(&env, campaign_id, &campaign);
