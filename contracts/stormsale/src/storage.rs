@@ -13,14 +13,17 @@ pub enum DataKey {
     Admin,
     Role(Address),
     Token,
+    Paused,
     CampaignCount,
     Campaign(u32),
     Sale(u32, Address),
     CampaignOperator(u32, Address),
+    SplitCount,
+    Split(u32),
 }
 
 #[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoleType {
     Admin,
     Advertiser,
@@ -33,7 +36,7 @@ pub enum RoleType {
 pub struct Campaign {
     pub id: u32,
     pub advertiser: Address,
-    pub commission_rate: u32, // e.g., 500 = 5%
+    pub commission_rate: u32, // basis points: 1..=10_000 (500 = 5%)
     pub clearing_period: u32, // seconds until a payout can be claimed
     pub budget: i128,         // remaining escrow budget locked in the contract
     pub active: bool,
@@ -50,15 +53,86 @@ pub struct Sale {
     pub approved_by_auditor: bool,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SplitRecipient {
+    pub recipient: Address,
+    pub share_bps: u32, // basis points summing to 10_000 across all recipients
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SplitRecord {
+    pub id: u32,
+    pub payer: Address,
+    pub token: Address,
+    pub total_amount: i128,
+    pub recipient_count: u32,
+    pub timestamp: u64,
+}
+
 pub const LEDGER_THRESHOLD: u32 = 100_000;
 pub const LEDGER_EXTEND: u32 = 200_000;
+pub const MAX_BPS: u32 = 10_000;
+pub const MAX_SPLIT_RECIPIENTS: u32 = 25;
 
-// Helpers
-pub fn get_token_address(env: &Env) -> Option<Address> {
+pub fn extend_instance_ttl(env: &Env) {
     env.storage()
         .instance()
         .extend_ttl(LEDGER_THRESHOLD, LEDGER_EXTEND);
+}
+
+pub fn get_admin(env: &Env) -> Option<Address> {
+    extend_instance_ttl(env);
+    env.storage().instance().get(&DataKey::Admin)
+}
+
+pub fn get_token_address(env: &Env) -> Option<Address> {
+    extend_instance_ttl(env);
     env.storage().instance().get(&DataKey::Token)
+}
+
+pub fn is_paused(env: &Env) -> bool {
+    extend_instance_ttl(env);
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+pub fn set_paused(env: &Env, paused: bool) {
+    env.storage().instance().set(&DataKey::Paused, &paused);
+    extend_instance_ttl(env);
+}
+
+pub fn get_role(env: &Env, account: &Address) -> RoleType {
+    let key = DataKey::Role(account.clone());
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_EXTEND);
+        return env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(RoleType::Affiliate);
+    }
+    RoleType::Affiliate
+}
+
+pub fn set_role(env: &Env, account: &Address, role: RoleType) {
+    let key = DataKey::Role(account.clone());
+    env.storage().persistent().set(&key, &role);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_EXTEND);
+}
+
+pub fn remove_role(env: &Env, account: &Address) {
+    let key = DataKey::Role(account.clone());
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().remove(&key);
+    }
 }
 
 pub fn get_campaign(env: &Env, id: u32) -> Option<Campaign> {
@@ -99,6 +173,11 @@ pub fn set_sale(env: &Env, campaign_id: u32, affiliate: &Address, sale: &Sale) {
 
 pub fn is_campaign_operator(env: &Env, campaign_id: u32, operator: &Address) -> bool {
     let key = DataKey::CampaignOperator(campaign_id, operator.clone());
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_EXTEND);
+    }
     env.storage().persistent().get(&key).unwrap_or(false)
 }
 
@@ -112,4 +191,22 @@ pub fn set_campaign_operator(env: &Env, campaign_id: u32, operator: &Address, ap
     } else {
         env.storage().persistent().remove(&key);
     }
+}
+
+pub fn get_split(env: &Env, id: u32) -> Option<SplitRecord> {
+    let key = DataKey::Split(id);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_EXTEND);
+    }
+    env.storage().persistent().get(&key)
+}
+
+pub fn set_split(env: &Env, id: u32, record: &SplitRecord) {
+    let key = DataKey::Split(id);
+    env.storage().persistent().set(&key, record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_EXTEND);
 }

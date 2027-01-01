@@ -358,3 +358,172 @@ fn test_b2b_campaign_operator_delegation() {
     let res_revoked = client.try_log_sale(&operator, &campaign_id, &affiliate, &1_000_0000000i128);
     assert_eq!(res_revoked, Err(Ok(Error::Unauthorized)));
 }
+
+#[test]
+fn test_multi_sale_accumulation_preserves_unclaimed_commissions() {
+    let (env, client, admin, _token_admin, token_address, token_client, token_asset_client) =
+        setup_test_env();
+
+    client.init(&admin, &token_address);
+
+    let advertiser = Address::generate(&env);
+    let auditor = Address::generate(&env);
+    let affiliate = Address::generate(&env);
+
+    client.grant_role(&admin, &advertiser, &RoleType::Advertiser);
+    client.grant_role(&admin, &auditor, &RoleType::Auditor);
+    token_asset_client.mint(&advertiser, &5_000_0000000i128);
+
+    // 10% commission, 0s clearing period for instant payout test
+    let campaign_id = client.create_campaign(&advertiser, &1000u32, &0u32, &1_000_0000000i128);
+
+    // Log two separate sales for the same affiliate before claiming
+    client.log_sale(&advertiser, &campaign_id, &affiliate, &1_000_0000000i128);
+    client.log_sale(&advertiser, &campaign_id, &affiliate, &500_0000000i128);
+
+    let sale = client.get_sale(&campaign_id, &affiliate);
+    assert_eq!(sale.amount, 1_500_0000000i128);
+    assert_eq!(sale.commission, 150_0000000i128);
+    assert!(!sale.claimed);
+
+    client.audit_sale(&auditor, &campaign_id, &affiliate);
+    client.claim_payout(&affiliate, &campaign_id);
+
+    assert_eq!(token_client.balance(&affiliate), 150_0000000i128);
+    assert_eq!(client.get_campaign(&campaign_id).budget, 850_0000000i128);
+}
+
+#[test]
+fn test_commission_rate_bounds_validation() {
+    let (env, client, admin, _token_admin, token_address, _token_client, token_asset_client) =
+        setup_test_env();
+
+    client.init(&admin, &token_address);
+    let advertiser = Address::generate(&env);
+    client.grant_role(&admin, &advertiser, &RoleType::Advertiser);
+    token_asset_client.mint(&advertiser, &1_000_0000000i128);
+
+    assert_eq!(
+        client.try_create_campaign(&advertiser, &0u32, &0u32, &100_0000000i128),
+        Err(Ok(Error::InvalidCommissionRate))
+    );
+    assert_eq!(
+        client.try_create_campaign(&advertiser, &10_001u32, &0u32, &100_0000000i128),
+        Err(Ok(Error::InvalidCommissionRate))
+    );
+}
+
+#[test]
+fn test_emergency_pause_blocks_mutations_but_allows_escrow_refund() {
+    let (env, client, admin, _token_admin, token_address, token_client, token_asset_client) =
+        setup_test_env();
+
+    client.init(&admin, &token_address);
+    let advertiser = Address::generate(&env);
+    client.grant_role(&admin, &advertiser, &RoleType::Advertiser);
+    token_asset_client.mint(&advertiser, &1_000_0000000i128);
+
+    let campaign_id = client.create_campaign(&advertiser, &1000u32, &0u32, &500_0000000i128);
+
+    client.set_paused(&admin, &true);
+    assert!(client.is_paused());
+
+    // State-mutating operations are blocked while paused
+    assert_eq!(
+        client.try_create_campaign(&advertiser, &1000u32, &0u32, &100_0000000i128),
+        Err(Ok(Error::ContractPaused))
+    );
+
+    // Advertisers can still recover remaining unallocated escrow while paused
+    let refunded = client.refund_escrow(&advertiser, &campaign_id);
+    assert_eq!(refunded, 500_0000000i128);
+    assert_eq!(token_client.balance(&advertiser), 1_000_0000000i128);
+
+    // Unpause restores normal operations
+    client.set_paused(&admin, &false);
+    assert!(!client.is_paused());
+}
+
+#[test]
+fn test_role_revocation_and_admin_rotation() {
+    let (env, client, admin, _token_admin, token_address, _token_client, _token_asset_client) =
+        setup_test_env();
+
+    client.init(&admin, &token_address);
+    let advertiser = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+
+    client.grant_role(&admin, &advertiser, &RoleType::Advertiser);
+    assert_eq!(client.get_role(&advertiser), RoleType::Advertiser);
+
+    client.revoke_role(&admin, &advertiser);
+    assert_eq!(client.get_role(&advertiser), RoleType::Affiliate);
+
+    // Admin cannot revoke self
+    assert_eq!(
+        client.try_revoke_role(&admin, &admin),
+        Err(Ok(Error::InvalidRoleTarget))
+    );
+
+    // Rotate admin ownership
+    client.transfer_admin(&admin, &new_admin);
+    assert_eq!(client.get_role(&new_admin), RoleType::Admin);
+    assert_eq!(client.get_role(&admin), RoleType::Affiliate);
+}
+
+#[test]
+fn test_execute_team_hackathon_split_pay_with_exact_dust_handling() {
+    let (env, client, admin, _token_admin, token_address, token_client, token_asset_client) =
+        setup_test_env();
+
+    client.init(&admin, &token_address);
+
+    let sponsor = Address::generate(&env);
+    let dev_a = Address::generate(&env);
+    let dev_b = Address::generate(&env);
+    let dev_c = Address::generate(&env);
+
+    // 100 stroops split 3 ways (33.33% / 33.33% / 33.34% -> 33 / 33 / 34 = 100 exact)
+    token_asset_client.mint(&sponsor, &100i128);
+
+    let recipients = soroban_sdk::vec![
+        &env,
+        SplitRecipient {
+            recipient: dev_a.clone(),
+            share_bps: 3333,
+        },
+        SplitRecipient {
+            recipient: dev_b.clone(),
+            share_bps: 3333,
+        },
+        SplitRecipient {
+            recipient: dev_c.clone(),
+            share_bps: 3334,
+        },
+    ];
+
+    let split_id = client.execute_split(&sponsor, &token_address, &100i128, &recipients);
+    assert_eq!(split_id, 1);
+
+    assert_eq!(token_client.balance(&dev_a), 33);
+    assert_eq!(token_client.balance(&dev_b), 33);
+    assert_eq!(token_client.balance(&dev_c), 34);
+    assert_eq!(token_client.balance(&sponsor), 0);
+
+    let record = client.get_split(&split_id);
+    assert_eq!(record.total_amount, 100);
+    assert_eq!(record.recipient_count, 3);
+
+    // Invalid bps (not summing to 10_000) must fail
+    let bad_recipients = soroban_sdk::vec![
+        &env,
+        SplitRecipient {
+            recipient: dev_a,
+            share_bps: 5000,
+        },
+    ];
+    assert_eq!(
+        client.try_execute_split(&sponsor, &token_address, &100i128, &bad_recipients),
+        Err(Ok(Error::InvalidSplitConfig))
+    );
+}
